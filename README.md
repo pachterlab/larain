@@ -68,6 +68,21 @@ ground truth. The debris-flow highlight is a rough screen against typical USGS t
   manifest/feeds `s-maxage=15`.
 - **Update the server:** `scp server.py root@<ip>:/opt/larain/ && ssh root@<ip> 'systemctl restart larain'`.
 
+## Research archive
+
+The server keeps full-precision copies of everything it ingests in `/opt/larain/archive/` (capped at 9 GB,
+and it pauses before the disk gets low), for later analysis such as spatial or contrastive PCA:
+2-minute MRMS rain rate (analysis grid and a wider domain), hourly gauge-corrected totals, FLASH
+flash-flood products, our nowcasts, HRRR forecasts, and every change of the gauge, CHP, alert, river,
+USGS, storm-report and airport feeds. Layout and units: `archive/grid.json`; all times UTC.
+
+```sh
+rsync -a root@<server>:/opt/larain/archive/ ~/larain-archive/
+```
+
+`tools/larain_archive.py` loads it into numpy arrays / AnnData; `tools/backfill_archive.py` fills
+2-minute radar for a past period from NOAA's AWS archive.
+
 ## License
 
 BSD 2-Clause — see [LICENSE](LICENSE). Data belongs to its respective providers (see above).

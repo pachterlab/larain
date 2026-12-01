@@ -7,6 +7,7 @@ plus the static frontend in ./static.
     .venv/bin/python server.py            # http://localhost:8787
 """
 import base64
+import shutil
 import datetime as dt
 import email.utils
 import gzip
@@ -192,6 +193,7 @@ def decode_grib(raw_gz, want_pad=False):
         grid_meta.update(meta)
     if pad is not None:
         add_pad_frame(valid, pad)
+        archive.radar_wide(valid, pad)
     return crop, valid
 
 
@@ -329,6 +331,7 @@ def refresh_mrms(keys):
             elif key in ("ari", "ffg", "crest"):
                 fid = f"p{GV}{key}-{valid:%Y%m%d%H%M%S}"
                 frames.put(fid, arr)
+                archive.product(key, valid, arr)
                 old = products_meta.get(key)
                 products_meta[key] = {"id": fid, "valid": valid.isoformat(), "label": label, "unit": unit}
                 if old and old["id"] != fid:
@@ -349,6 +352,7 @@ history_lock = threading.Lock()
 def add_history_frame(valid, arr, publish=True):
     fid = f"r{GV}-{valid:%Y%m%d%H%M%S}"
     frames.put(fid, arr)
+    archive.radar(valid, arr)
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=HISTORY_HOURS, minutes=5)
     with history_lock:
         history[valid] = fid
@@ -473,6 +477,7 @@ def refresh_hourly():
                 continue
             a = np.where(arr < 0, 65535, np.clip(np.round(arr * 100), 0, 65534)).astype("<u2")
             np.save(_hourly_path(end, src), a)
+            archive.hourly(end, src, arr)
             if src == "p2":
                 try:
                     os.unlink(_hourly_path(end, "ro"))
@@ -602,6 +607,7 @@ def compute_nowcast():
         return
     with forecast_lock:
         nowcast_state.update({"t": t1, "frames": frames, "motion": v})
+    archive.nowcast(t1, frames, v)
     kmh = (v[0] ** 2 + v[1] ** 2) ** 0.5 * 1.1 * 60
     heading = (np.degrees(np.arctan2(v[1], -v[0])) + 360) % 360  # direction storms move toward
     set_status("nowcast", True, extra={"valid": t1.isoformat(), "speedKmh": round(kmh, 1), "toward": round(float(heading))})
@@ -716,6 +722,7 @@ def refresh_hrrr():
         return
     with forecast_lock:
         hrrr_state.update({"cycle": cycle, "frames": hf})
+    archive.hrrr(cycle, hf)
     meta = []
     for tend, arr in hf:
         fid = f"x{GV}-{cycle:%Y%m%d%H}-{tend:%Y%m%d%H%M}"
@@ -821,6 +828,7 @@ GAUGES = {"lac": [], "vc": [], "vc_la": []}
 def refresh_vc_gauges():
     try:
         d = fetch_json(f"{VC_RAIN}?cache={int(time.time())}", timeout=60)
+        archive.raw("vc_gauges", d)
         out, la = [], []
         for f in d.get("features", []):
             p = f.get("properties") or {}
@@ -1191,6 +1199,180 @@ def refresh_burn():
 # ---------------------------------------------------------------------------
 # Scheduler
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Research archive: full-precision copies of everything the site sees, for later
+# analysis (e.g. spatial / contrastive PCA). Written by one background thread so
+# the live pipeline never waits on disk. Hard cap on total size.
+#   archive/grid.json                       grid geometry (analysis + wide domains)
+#   archive/YYYY-MM-DD/radar/HHMMSS.npz     MRMS 2-min rain rate, mm/h, float16 [ny,nx], NaN = no data
+#   archive/YYYY-MM-DD/radar_wide/HHMMSS.npz  same, wider domain (storms on approach)
+#   archive/YYYY-MM-DD/hourly/HH_{p2,ro}.npz  MRMS 1-h QPE ending HH:00 UTC, mm (p2 gauge-corrected)
+#   archive/YYYY-MM-DD/products/{ari,ffg,crest}_HHMMSS.npz  FLASH flash-flood products
+#   archive/YYYY-MM-DD/nowcast/HHMMSS.npz   our nowcast issued at HHMMSS: leads (min), rate [L,ny,nx]
+#   archive/YYYY-MM-DD/hrrr/cycHH.npz       HRRR run: t (ISO), rate [n,ny,nx] mm/h (15-min means)
+#   archive/YYYY-MM-DD/feeds/<feed>.jsonl.gz  every change of each JSON feed: {"t": unix, "data": ...}
+#   archive/YYYY-MM-DD/raw/vc_gauges.jsonl.gz Ventura regional gauge GeoJSON, unfiltered
+# All times UTC.
+# ---------------------------------------------------------------------------
+import queue as _queue
+
+ARCHIVE = os.environ.get("LARAIN_ARCHIVE", os.path.join(ROOT, "archive"))
+ARCHIVE_MAX_BYTES = int(float(os.environ.get("LARAIN_ARCHIVE_MAX_GB", "9")) * 1e9)
+ARCHIVE_MIN_FREE = 6e9   # never let the disk get below this
+
+
+class Archive:
+    def __init__(self, root):
+        self.root = root
+        self.q = _queue.Queue(maxsize=400)
+        self.size = 0
+        self.full = False
+        self.etags = {}
+        self.dropped = 0
+        self.written = 0
+
+    def start(self):
+        os.makedirs(self.root, exist_ok=True)
+        self._measure()
+        threading.Thread(target=self._writer, daemon=True).start()
+        threading.Thread(target=self._feeds_loop, daemon=True).start()
+
+    # -- producers (cheap, never block) --
+    def _put(self, job):
+        if self.full:
+            return
+        try:
+            self.q.put_nowait(job)
+        except _queue.Full:
+            self.dropped += 1
+
+    @staticmethod
+    def _f16(arr):
+        a = np.asarray(arr, dtype=np.float32)
+        return np.where(a < 0, np.nan, a).astype(np.float16)
+
+    def radar(self, valid, arr):
+        self._put(("npz", f"{valid:%Y-%m-%d}/radar/{valid:%H%M%S}.npz", {"rate": self._f16(arr)}, True))
+
+    def radar_wide(self, valid, pad):
+        arr, off = pad
+        self._put(("npz", f"{valid:%Y-%m-%d}/radar_wide/{valid:%H%M%S}.npz",
+                   {"rate": self._f16(arr), "offset": np.array(off, np.int32)}, True))
+
+    def hourly(self, end, src, arr):
+        self._put(("npz", f"{end:%Y-%m-%d}/hourly/{end:%H}_{src}.npz", {"qpe": self._f16(arr)}, True))
+
+    def product(self, key, valid, arr):
+        self._put(("npz", f"{valid:%Y-%m-%d}/products/{key}_{valid:%H%M%S}.npz", {key: self._f16(arr)}, True))
+
+    def nowcast(self, t1, frames_by_lead, motion):
+        leads = [L for L in sorted(frames_by_lead) if L % 15 == 0]  # 15,30..120 min (recomputable from radar)
+        self._put(("npz", f"{t1:%Y-%m-%d}/nowcast/{t1:%H%M%S}.npz",
+                   {"leads": np.array(leads, np.int16),
+                    "rate": np.stack([self._f16(frames_by_lead[L]) for L in leads]),
+                    "motion_px_per_min": np.array(motion or (0, 0), np.float32)}, True))
+
+    def hrrr(self, cycle, hf):
+        self._put(("npz", f"{cycle:%Y-%m-%d}/hrrr/cyc{cycle:%H}.npz",
+                   {"t": np.array([t.isoformat() for t, _ in hf]),
+                    "rate": np.stack([self._f16(a[1::3, 1::3]) for _, a in hf])}, True))  # native 3 km: grid[1::3, 1::3]
+
+    def raw(self, name, obj):
+        now = dt.datetime.now(dt.timezone.utc)
+        self._put(("jsonl", f"{now:%Y-%m-%d}/raw/{name}.jsonl.gz", {"t": time.time(), "data": obj}, False))
+
+    # -- feeds: snapshot every change of every JSON feed --
+    def _feeds_loop(self):
+        time.sleep(30)
+        while True:
+            try:
+                now = dt.datetime.now(dt.timezone.utc)
+                with store.lock:
+                    items = list(store.data.items())
+                for name, (gz, ts, etag) in items:
+                    if self.etags.get(name) == etag:
+                        continue
+                    self.etags[name] = etag
+                    self._put(("jsonl", f"{now:%Y-%m-%d}/feeds/{name}.jsonl.gz",
+                               {"t": ts, "data": json.loads(gzip.decompress(gz))}, False))
+                sj = os.path.join(ROOT, "stats.json")
+                if os.path.exists(sj):
+                    self._put(("copy", "visitors_stats.json", sj, False))
+            except Exception as e:
+                log("archive feeds", e)
+            time.sleep(60)
+
+    # -- writer --
+    def _grid(self):
+        p = os.path.join(self.root, "grid.json")
+        if grid_meta and not os.path.exists(p):
+            g = dict(grid_meta)
+            json.dump({
+                "analysis": {**g, "note": "row 0 = north edge; cell centers at north - (j+0.5)*res, west + (i+0.5)*res"},
+                "wide": {"north": PAD_N, "south": PAD_S, "west": PAD_W, "east": PAD_E, "res": g["res"],
+                         "note": "radar_wide arrays; 'offset' = (row, col) of the analysis grid inside it"},
+                "hrrr": "HRRR fields are the analysis grid subsampled [1::3, 1::3] (native ~3 km)",
+                "nowcast": "advection nowcast from 2-min radar; leads in minutes after the file's time",
+                "units": {"radar": "mm/h", "hourly": "mm in the hour ending HH:00 UTC", "hrrr": "mm/h",
+                          "ari": "years", "ffg": "ratio of QPE to flash-flood guidance", "crest": "m^3/s/km^2"},
+                "times": "UTC", "missing": "NaN",
+            }, open(p, "w"), indent=1)
+
+    def _measure(self):
+        self._grid()
+        total = 0
+        for dp, _, fns in os.walk(self.root):
+            for fn in fns:
+                try:
+                    total += os.path.getsize(os.path.join(dp, fn))
+                except OSError:
+                    pass
+        self.size = total
+        free = shutil.disk_usage(self.root).free
+        was = self.full
+        self.full = total > ARCHIVE_MAX_BYTES or free < ARCHIVE_MIN_FREE
+        if self.full and not was:
+            log(f"archive: FULL ({total / 1e9:.2f} GB, {free / 1e9:.1f} GB free) - pausing")
+        set_status("archive", not self.full, "size cap reached" if self.full else None,
+                   extra={"gb": round(total / 1e9, 3), "files": self.written, "dropped": self.dropped})
+
+    def _writer(self):
+        last_measure = time.time()
+        while True:
+            try:
+                job = self.q.get(timeout=30)
+            except _queue.Empty:
+                job = None
+            if job:
+                kind, rel, payload, skip_existing = job
+                path = os.path.join(self.root, rel)
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    if kind == "npz":
+                        if not (skip_existing and os.path.exists(path) and "/hourly/" not in rel):
+                            tmp = path + ".tmp.npz"
+                            np.savez_compressed(tmp, **payload)
+                            os.replace(tmp, path)
+                            self.size += os.path.getsize(path)
+                            self.written += 1
+                    elif kind == "jsonl":
+                        line = gzip.compress((json.dumps(payload, separators=(",", ":")) + "\n").encode(), 6)
+                        with open(path, "ab") as f:
+                            f.write(line)   # concatenated gzip members = one valid .gz stream
+                        self.size += len(line)
+                        self.written += 1
+                    elif kind == "copy":
+                        shutil.copyfile(payload, path)
+                except Exception as e:
+                    log("archive write", rel, e)
+            if time.time() - last_measure > 300 or self.size > ARCHIVE_MAX_BYTES:
+                last_measure = time.time()
+                self._measure()
+
+
+archive = Archive(ARCHIVE)
+
+
 def every(seconds, fn, *args, delay=0):
     def loop():
         time.sleep(delay)
@@ -1523,6 +1705,7 @@ def main():
     srv = ThreadingHTTPServer((os.environ.get("HOST", "127.0.0.1"), PORT), Handler)
     global STATS_KEY
     STATS_KEY = stats_key()
+    archive.start()
     threading.Thread(target=stats_loop, daemon=True).start()
     log(f"LA Rain on http://localhost:{PORT}")
     start_jobs()

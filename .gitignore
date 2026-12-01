@@ -8,3 +8,4 @@ node_modules/
 stats.json
 stats.json.tmp
 stats.key
+archive/
