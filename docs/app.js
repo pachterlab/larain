@@ -74,6 +74,7 @@ const S = {
   mode: QS.get("mode") === "moment" ? "moment" : (localStorage.getItem("mode") || "total"),
   season: QS.get("season") === "1",
   flash: FLASH[QS.get("flash")] ? QS.get("flash") : "",
+  palette: (QS.get("palette") || localStorage.getItem("palette")) === "classic" ? "classic" : "blue",
   layers: JSON.parse(localStorage.getItem("layers") || "null") || {},
   grid: null, products: {}, frames: [], framesKey: "", hourly: [], hourlyKey: "", fcst: [], fcstKey: "", fcstMeta: {},
   data: {}, status: {},
@@ -164,6 +165,11 @@ const RAMPS = {
     light: buildLUT([[0, "#fcd2b5", .55], [.35, "#f7a35c", .75], [.6, "#e76624", .88], [.8, "#c2501a", .95], [1, "#7a2e0b", 1]]),
   },
 };
+// Classic radar palette (NWS reflectivity colors, jet-like): cyan/blue -> greens -> yellow/orange -> reds -> magenta/purple -> white
+RAMPS.classic = buildLUT([[0, "#04e9e7", .55], [.07, "#019ff4", .7], [.14, "#0300f4", .8], [.22, "#02fd02", .88], [.3, "#01c501", .92],
+  [.38, "#008e00", .95], [.47, "#fdf802", 1], [.55, "#e5bc00", 1], [.62, "#fd9500", 1], [.7, "#fd0000", 1], [.77, "#d40000", 1],
+  [.84, "#bc0000", 1], [.9, "#f800fd", 1], [.96, "#9854c6", 1], [1, "#fdfdfd", 1]]);
+const rainLUT = () => S.palette === "classic" ? RAMPS.classic : RAMPS.rain[S.theme];
 const lutHex = (lut, t) => { const i = Math.max(0, Math.min(255, Math.round(t * 255))) * 4; return `rgb(${lut[i]},${lut[i + 1]},${lut[i + 2]})`; };
 function interpLog(anch, x) {
   if (x <= anch[0][0]) return anch[0][1];
@@ -436,7 +442,7 @@ function renderNow() {
   }
   const view = currentView();
   if (!view) { title.textContent = "Loading radar…"; sub.textContent = ""; return; }
-  paint(layerOn("rain") ? view.v : null, makeMapper(view.maxIn), RAMPS.rain[S.theme]);
+  paint(layerOn("rain") ? view.v : null, makeMapper(view.maxIn), rainLUT());
   const fut = S.tmin > 0, a = Math.abs(S.tmin);
   const src = view.seg ? (view.seg.fc ? (view.seg.kind === "hrrr" ? "HRRR model" : view.seg.kind === "blend" ? "radar nowcast → HRRR" : "radar nowcast") : view.seg.kind) : "";
   const fcBadge = fut ? `<span class="badge fc">Forecast</span>` : "";
@@ -463,7 +469,7 @@ function renderNow() {
 // ---------------------------------------------------------------------------
 function drawLegend(view) {
   const flash = !!S.flash;
-  const lut = (flash ? RAMPS.flash : RAMPS.rain)[S.theme];
+  const lut = flash ? RAMPS.flash[S.theme] : rainLUT();
   let mapper, ticks, label;
   if (flash) {
     const def = FLASH[S.flash];
@@ -750,7 +756,7 @@ function updateGauges() {
   const feats = G.gauges.map(g => {
     const r = getV(g), mm = r == null ? null : r.v * MM, t = mm == null || !mapper ? -1 : mapper(mm);
     return { type: "Feature", geometry: { type: "Point", coordinates: [g.lon, g.lat] },
-      properties: { id: g.id, name: g.name, v: mm || 0, c: t < 0 ? empty : lutHex(RAMPS.rain.dark, Math.max(t, 0.35)),
+      properties: { id: g.id, name: g.name, v: mm || 0, c: t < 0 ? empty : lutHex(S.palette === "classic" ? RAMPS.classic : RAMPS.rain.dark, Math.max(t, S.palette === "classic" ? 0.15 : 0.35)),
                     lbl: mm == null ? "" : (r.approx ? "≈" : "") + fmtDepth(mm, rate) } };
   });
   setSrc("gauges", { type: "FeatureCollection", features: feats });
@@ -1457,6 +1463,11 @@ function setFlash(k, quiet) {
   if (k) { if (S.play.on) stopPlay(); if (S.season) setSeason(false, true); }
   if (!quiet) render();
 }
+function setPalette(k) {
+  S.palette = k; localStorage.setItem("palette", k);
+  $$("#palette-seg button").forEach(b => b.classList.toggle("active", b.dataset.palette === k));
+  updateGauges(); render();
+}
 function initControls() {
   $$(".tabs button").forEach(b => b.onclick = () => {
     $$(".tabs button").forEach(x => x.classList.toggle("active", x === b));
@@ -1472,6 +1483,7 @@ function initControls() {
     };
   });
   $$("#flash-seg button").forEach(b => b.onclick = () => setFlash(b.dataset.flash));
+  $$("#palette-seg button").forEach(b => { b.onclick = () => setPalette(b.dataset.palette); b.classList.toggle("active", b.dataset.palette === S.palette); });
   $$("#mode-seg button").forEach(b => b.onclick = () => setMode(b.dataset.mode));
   $$("#mode-seg button").forEach(b => b.classList.toggle("active", b.dataset.mode === S.mode));
   $("#btn-season").onclick = () => setSeason(!S.season);
@@ -1498,6 +1510,7 @@ function initControls() {
     else if (e.key === "p" || e.key === "P") $("#btn-panel").click();
     else if (e.key === "m" || e.key === "M") setMode(S.mode === "total" ? "moment" : "total");
     else if (e.key === "n" || e.key === "N") setTime(0);
+    else if (e.key === "c" || e.key === "C") setPalette(S.palette === "classic" ? "blue" : "classic");
     else if (e.key === "Escape") { if (S.play.on) stopPlay(); stopTv(); if (popup) popup.remove(); }
   });
   if (innerWidth < 760) document.body.classList.add("panel-hidden");
