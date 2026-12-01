@@ -55,3 +55,15 @@ It renders the rain field itself into a canvas, so hovering and clicking read ac
 Radar-only totals can over- or under-estimate (especially behind mountains); gauges are the
 ground truth. The debris-flow highlight is a rough screen against typical USGS thresholds
 (~0.3–0.5 in/h 15-min intensity). **Always follow official NWS warnings.**
+
+## Deployment
+
+- **Site:** https://pachterlab.github.io/larain/ — GitHub Pages serves `docs/` from `main`.
+  `docs/config.js` points the Pages copy at the data server.
+- **Data server:** `https://api.larain.info` — Hetzner Cloud (Hillsboro, OR; must be in the US,
+  CHP blocks non-US addresses), Ubuntu, `server.py` as systemd service `larain`, Caddy for HTTPS.
+  Set up with `deploy/setup.sh api.larain.info`.
+- **CDN:** Cloudflare (proxied DNS, SSL Full (strict), cache rule "eligible for cache, respect
+  origin Cache-Control" on `api.larain.info`). Frames are immutable (cached 1 year);
+  manifest/feeds `s-maxage=15`.
+- **Update the server:** `scp server.py root@<ip>:/opt/larain/ && ssh root@<ip> 'systemctl restart larain'`.
