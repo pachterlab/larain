@@ -680,6 +680,15 @@ function addLayers() {
   map.addLayer({ id: "gauges-t", type: "symbol", source: "gauges", minzoom: 9.6, filter: [">", ["get", "v"], 0],
     layout: { "text-field": ["get", "lbl"], "text-font": FONT_B, "text-size": ["interpolate", ["linear"], ["zoom"], 9.6, 10, 14, 13], "text-offset": [0, 1.05], "text-anchor": "top", "symbol-sort-key": ["-", 0, ["get", "v"]] },
     paint: { "text-color": txt, "text-halo-color": halo, "text-halo-width": 1.5 } });
+  add("power", { type: "geojson", data: EMPTY });
+  map.addLayer({ id: "power-c", type: "circle", source: "power", paint: {
+    "circle-radius": ["interpolate", ["linear"], ["zoom"], 8, ["interpolate", ["linear"], ["sqrt", ["get", "n"]], 1, 3, 10, 5, 30, 8, 100, 13],
+                                                         13, ["interpolate", ["linear"], ["sqrt", ["get", "n"]], 1, 6, 10, 9, 30, 13, 100, 20]],
+    "circle-color": ["case", ["get", "planned"], "#8b93a3", "#f5b82e"], "circle-opacity": 0.85,
+    "circle-stroke-color": ["case", ["get", "planned"], "#5b6270", "#7a4d00"], "circle-stroke-width": 1.2 } });
+  map.addLayer({ id: "power-t", type: "symbol", source: "power", minzoom: 9.5, filter: [">=", ["get", "n"], 50],
+    layout: { "text-field": ["concat", "⚡", ["get", "lbl"]], "text-font": FONT_B, "text-size": 10.5, "text-offset": [0, 1.2], "text-anchor": "top" },
+    paint: { "text-color": txt, "text-halo-color": halo, "text-halo-width": 1.5 } });
   add("asos", { type: "geojson", data: EMPTY });
   map.addLayer({ id: "asos-c", type: "circle", source: "asos", paint: { "circle-radius": 5, "circle-color": ring, "circle-stroke-color": "#9887ef", "circle-stroke-width": 2 } });
   map.addLayer({ id: "asos-t", type: "symbol", source: "asos",
@@ -703,7 +712,7 @@ function applyVisibility() {
   if (!styleReady) return;
   setVis(["fema"], layerOn("fema")); setVis(["burn-f", "burn-l", "burn-t"], layerOn("burn"));
   setVis(["gauges-c", "gauges-t"], layerOn("gauges")); setVis(["usgs-c"], layerOn("usgs"));
-  setVis(["nwps-c", "nwps-t"], layerOn("nwps")); setVis(["flow-c"], layerOn("flow")); setVis(["asos-c", "asos-t"], layerOn("asos"));
+  setVis(["nwps-c", "nwps-t"], layerOn("nwps")); setVis(["flow-c"], layerOn("flow")); setVis(["asos-c", "asos-t"], layerOn("asos")); setVis(["power-c", "power-t"], layerOn("power"));
   const fa = layerOn("alerts"), oa = layerOn("otheralerts");
   const filt = fa && oa ? null : fa ? ["get", "flood"] : oa ? ["!", ["get", "flood"]] : ["==", 1, 0];
   ["alerts-f", "alerts-l"].forEach(id => map.getLayer(id) && map.setFilter(id, filt));
@@ -777,6 +786,23 @@ function updateUsgs() {
 function updateFlow() {
   const d = S.data.flow; if (!d) return;
   setSrc("flow", { type: "FeatureCollection", features: d.sites.map(s => ({ type: "Feature", geometry: { type: "Point", coordinates: [s.lon, s.lat] }, properties: { id: s.id, cfs: Math.max(0, s.cfs) } })) });
+}
+function updatePower() {
+  const d = S.data.power; if (!d) return;
+  setSrc("power", { type: "FeatureCollection", features: d.outages.map(o => ({ type: "Feature", geometry: { type: "Point", coordinates: [o.lon, o.lat] },
+    properties: { id: o.id, n: o.customers, planned: o.planned, lbl: o.customers.toLocaleString() } })) });
+}
+const UTIL_NAME = { SCE: "Southern California Edison", SDGE: "San Diego Gas & Electric", PGE: "PG&E" };
+function popupPower(id) {
+  const o = S.data.power.outages.find(x => x.id === id); if (!o) return;
+  const when = t => t ? new Date(t).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }) : "–";
+  openPopup([o.lon, o.lat], `<h4>⚡ Power outage · ${o.customers.toLocaleString()} customer${o.customers === 1 ? "" : "s"}</h4>
+    <div class="sub">${esc(UTIL_NAME[o.util] || o.util)} · ${esc(o.county)} County${o.planned ? ` · <span class="badge quiet">Planned</span>` : ""}</div>
+    <div class="grid" style="grid-template-columns:1fr 1fr">
+      <div><div class="k">Out since</div><div class="v">${when(o.start)}</div></div>
+      <div><div class="k">Estimated restore</div><div class="v">${when(o.restore)}${o.restore && Date.parse(o.restore) < Date.now() ? ` <small class="muted">(overdue)</small>` : ""}</div></div></div>
+    <div class="small">Cause: ${esc(o.cause || "unknown")}</div>
+    <div class="small muted">Via Cal OES, from the utility's outage map. LADWP outages are not included.</div>`);
 }
 function updateAsos() {
   const d = S.data.asos; if (!d) return;
@@ -935,7 +961,7 @@ function updateLandmarks() {
     m.getElement().title = v > 0.1 ? `${fmtDepth(v, true)}` : "dry";
   });
 }
-function pushAllSources() { updateGauges(); updateNwps(); updateUsgs(); updateFlow(); updateAsos(); updateAlerts(); updateBurn(); }
+function pushAllSources() { updateGauges(); updateNwps(); updateUsgs(); updateFlow(); updateAsos(); updatePower(); updateAlerts(); updateBurn(); }
 
 // ---------------------------------------------------------------------------
 // Popups
@@ -1129,7 +1155,7 @@ function popupPoint(ll, title, alertIdx = []) {
   });
 }
 
-const CLICKABLE = ["gauges-c", "nwps-c", "usgs-c", "flow-c", "asos-c", "burn-f", "alerts-f"];
+const CLICKABLE = ["gauges-c", "nwps-c", "usgs-c", "flow-c", "asos-c", "power-c", "burn-f", "alerts-f"];
 map.on("click", e => {
   stopTv();
   const layers = CLICKABLE.filter(id => map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== "none");
@@ -1142,12 +1168,13 @@ map.on("click", e => {
     if (id === "usgs-c") return popupUsgs(p.id);
     if (id === "flow-c") return popupFlow(p.id);
     if (id === "asos-c") return popupAsos(p.id);
+    if (id === "power-c") return popupPower(p.id);
     if (id === "burn-f") { const all = S.data.burnFC.features.find(x => x.properties.name === p.name); return popupBurn(all ? all.properties : p, e.lngLat); }
   }
   popupPoint(e.lngLat, null, feats.filter(x => x.layer.id === "alerts-f").map(x => x.properties.idx));
 });
 map.on("mousemove", e => {
-  const layers = CLICKABLE.slice(0, 6).filter(id => map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== "none");
+  const layers = CLICKABLE.slice(0, 7).filter(id => map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== "none");
   map.getCanvas().style.cursor = map.queryRenderedFeatures(e.point, { layers }).length ? "pointer" : "crosshair";
   hoverReadout(e);
 });
@@ -1273,6 +1300,11 @@ function updateTiles() {
     tiles.push({ k: "Roads (CHP)", v: `${fl.length}<small> flooding</small>`, s: `${wx.length} weather-related incidents`, st: fl.length ? "serious" : null,
                  click: fl[0] && (() => { flyTo(...fl[0].geometry.coordinates, 13); popupChp(fl[0]); }) });
   }
+  if (S.data.power) {
+    const os = S.data.power.outages, n = os.reduce((a, o) => a + o.customers, 0), big = os[0];
+    tiles.push({ k: "Power outages", v: n.toLocaleString(), s: os.length ? `customers out · ${os.length} outages · not LADWP` : "none reported (LADWP not included)",
+                 st: n >= 10000 ? "serious" : n >= 2000 ? "warning" : null, click: big && (() => { flyTo(big.lon, big.lat, 12); popupPower(big.id); }) });
+  }
   const el = $("#tiles");
   el.innerHTML = tiles.map((t, i) => `<div class="tile ${t.click ? "click" : ""} ${t.st ? "status-" + t.st : ""}" data-i="${i}"><div class="k">${esc(t.k)}</div><div class="v">${t.v}</div><div class="s" title="${esc(t.s)}">${esc(t.s)}</div></div>`).join("");
   el.querySelectorAll(".tile.click").forEach(d => d.onclick = () => tiles[d.dataset.i].click());
@@ -1296,6 +1328,8 @@ function updateFeed() {
   if (soon.length) ev.push({ t: Date.now(), ic: "🪨", title: `<span class="badge warning">Forecast</span> Heavy rain possible on ${soon.length} burn scar${soon.length > 1 ? "s" : ""}`,
     sub: soon.map(h => h.name).join(", ") + " · next 3 h", go: () => { setMode("total"); setTime(180); const c = centroid(soon[0].f.geometry); flyTo(c[0], c[1], 10); } });
   (S.data.lsr?.features || []).forEach(f => { const p = f.properties; ev.push({ t: Date.parse(p.valid), ic: LSR_ICON(p.typetext), title: `${esc(p.typetext)}${p.magf != null ? " " + p.magf + " " + esc(p.unit || "") : ""}`, sub: `${p.city} · ${p.source}`, go: () => { flyTo(...f.geometry.coordinates, 12); popupLsr(f); } }); });
+  (S.data.power?.outages || []).filter(o => o.customers >= 500 && !o.planned).forEach(o => ev.push({ t: Date.parse(o.start), ic: "⚡",
+    title: `Power outage · ${o.customers.toLocaleString()} customers`, sub: `${o.county} County · ${o.cause || "cause unknown"}`, go: () => { flyTo(o.lon, o.lat, 12); popupPower(o.id); } }));
   (S.data.chp?.features || []).filter(f => f.properties.weather && chpReal(f)).forEach(f => { const p = f.properties; ev.push({ t: chpTime(p.time), ic: p.flood ? "🌊" : "🚗", title: esc(p.type.replace(/^\w+-/, "")), sub: `${p.location}${p.area ? " · " + p.area : ""}`, go: () => { flyTo(...f.geometry.coordinates, 13); popupChp(f); } }); });
   if (S.data.gauges) {
     const t = S.data.gauges.updated * 1000;
@@ -1327,7 +1361,7 @@ function updateAfd() {
 const FEED_NAMES = { "mrms:rate": "Rain rate (MRMS)", "history": "3-hour radar history", "hourly": "7-day hourly archive", "nowcast": "Radar nowcast (0–2 h)", "hrrr": "HRRR forecast (to 18 h)",
   "mrms:q1h": "1-hour total", "mrms:ari": "Return period (FLASH)", "mrms:ffg": "Flood guidance ratio (FLASH)", "mrms:crest": "Modeled flash flow (FLASH)",
   "lacounty:gauges": "LA County rain gauges", "vc:gauges": "Regional gauges (Ventura Co. aggregate)", "lacounty:flow": "LA County stream flow", "nwps": "NWS river gauges", "usgs": "USGS stream gauges", "nws:alerts": "NWS alerts",
-  "nws:afd": "Forecast discussion", "iem:lsr": "Storm reports", "chp": "CHP incidents", "asos": "Airport stations", "burn": "Burn scars" };
+  "nws:afd": "Forecast discussion", "iem:lsr": "Storm reports", "chp": "CHP incidents", "caloes:power": "Power outages", "asos": "Airport stations", "burn": "Burn scars" };
 function updateStatus() {
   const f = S.status.feeds || {};
   const info = (k, s) => s.count ?? s.frames ?? (k === "nowcast" && s.speedKmh != null ? `${Math.round(s.speedKmh / 1.609)} mph ${compassWord(s.toward)}` : k === "hrrr" && s.cycle ? `${new Date(s.cycle).getUTCHours()}Z run` : s.valid ? clock(s.valid) : "");
@@ -1448,6 +1482,7 @@ const LOADERS = {
   lsr: () => { updateLsr(); updateFeed(); },
   chp: () => { updateChp(); updateTiles(); updateFeed(); },
   asos: () => { updateAsos(); updateAsosTable(); },
+  power: () => { updatePower(); updateTiles(); updateFeed(); },
   burn: () => { updateBurn(); },
   afd: updateAfd,
 };
@@ -1532,7 +1567,7 @@ render();
 setInterval(() => { if (!document.hidden) loadManifest(); }, 30000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { loadManifest(); loadStatus(); } });
 setInterval(() => !document.hidden && ["gauges", "chp", "alerts"].forEach(loadFeed), 120000);
-setInterval(() => !document.hidden && ["nwps", "usgs", "flow", "lsr", "asos"].forEach(loadFeed), 300000);
+setInterval(() => !document.hidden && ["nwps", "usgs", "flow", "lsr", "asos", "power"].forEach(loadFeed), 300000);
 setInterval(() => ["afd", "burn"].forEach(loadFeed), 1800000);
 setInterval(() => { if (!document.hidden) loadStatus(); $$("#feed li[data-i]").forEach(li => { const e = S.feed[li.dataset.i]; if (e) li.querySelector(".ago").textContent = ago(e.t); }); }, 30000);
 })();

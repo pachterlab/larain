@@ -1145,6 +1145,56 @@ def refresh_chp():
         log("chp error", e)
 
 
+# ---------------------------------------------------------------------------
+# Power outages: Cal OES statewide feed (pulled from the utilities' public outage maps every 15 min).
+# Covers SCE, SDG&E, PG&E...; LADWP is not included.
+# ---------------------------------------------------------------------------
+CALOES_POWER = "https://services.arcgis.com/BLN4oKB0N1YSgvY8/arcgis/rest/services/Power_Outages_(View)/FeatureServer"
+POWER_COUNTIES = ("LOS ANGELES", "VENTURA", "ORANGE", "RIVERSIDE", "SAN BERNARDINO", "SANTA BARBARA", "KERN")
+
+
+def refresh_power():
+    try:
+        q = {"where": "1=1", "geometry": f"{LON_W - 0.1},{LAT_S - 0.1},{LON_E + 0.1},{LAT_N + 0.1}",
+             "geometryType": "esriGeometryEnvelope", "inSR": "4326", "spatialRel": "esriSpatialRelIntersects",
+             "outSR": "4326", "outFields": "*", "resultRecordCount": "2000", "f": "json"}
+        d = fetch_json(f"{CALOES_POWER}/0/query?" + urllib.parse.urlencode(q), timeout=40)
+        if "error" in d:
+            raise RuntimeError(d["error"])
+        ms = lambda v: dt.datetime.fromtimestamp(v / 1000, dt.timezone.utc).isoformat() if v else None
+        out = []
+        for f in d.get("features", []):
+            a, g = f["attributes"], f.get("geometry") or {}
+            if g.get("x") is None:
+                continue
+            out.append({"id": str(a.get("IncidentId") or a.get("OBJECTID")), "util": a.get("UtilityCompany"),
+                        "lat": round(g["y"], 5), "lon": round(g["x"], 5), "customers": a.get("ImpactedCustomers") or 0,
+                        "start": ms(a.get("StartDate")), "restore": ms(a.get("EstimatedRestoreDate")),
+                        "cause": (a.get("Cause") or "").strip(), "county": (a.get("County") or "").title(),
+                        "planned": a.get("OutageType") == "Planned", "status": a.get("OutageStatus")})
+        out.sort(key=lambda o: -o["customers"])
+        cq = {"where": "NAME IN (" + ",".join(f"'{c}'" for c in POWER_COUNTIES) + ")",
+              "outFields": "NAME,Number_Impacted_Customers,Number_Incidents,Impacted_Customers_Planned,Impacted_Cutomers_Not_Planned",
+              "returnGeometry": "false", "f": "json"}
+        counties = []
+        try:
+            for f in fetch_json(f"{CALOES_POWER}/2/query?" + urllib.parse.urlencode(cq), timeout=40).get("features", []):
+                a = f["attributes"]
+                counties.append({"name": a["NAME"].title(), "customers": a.get("Number_Impacted_Customers") or 0,
+                                 "incidents": a.get("Number_Incidents") or 0,
+                                 "planned": a.get("Impacted_Customers_Planned") or 0,
+                                 "unplanned": a.get("Impacted_Cutomers_Not_Planned") or 0})
+        except Exception as e:
+            log("power counties", e)
+        store.put("power", {"source": "Cal OES statewide power outages (from utility outage maps; LADWP not included)",
+                            "updated": time.time(), "outages": out,
+                            "counties": sorted(counties, key=lambda c: -c["customers"])})
+        set_status("caloes:power", True, extra={"count": len(out), "customers": sum(o["customers"] for o in out)})
+    except Exception as e:
+        set_status("caloes:power", False, e)
+        log("power error", e)
+
+
 def refresh_asos():
     try:
         d = fetch_json("https://mesonet.agron.iastate.edu/api/1/currents.json?network=CA_ASOS")["data"]
@@ -1399,6 +1449,7 @@ def start_jobs():
     every(1800, refresh_afd, delay=5)
     every(300, refresh_lsr, delay=6)
     every(120, refresh_chp, delay=2)
+    every(300, refresh_power, delay=7)
     every(600, refresh_asos, delay=3)
     every(6 * 3600, refresh_burn, delay=8)
     threading.Thread(target=backfill_history, daemon=True, name="backfill").start()

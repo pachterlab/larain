@@ -113,6 +113,7 @@ body.panel-hidden #panel { transform: translateX(-370px); opacity: 0; pointer-ev
 .badge.warning { background: var(--warning); }
 .badge.serious { background: var(--serious); }
 .badge.critical { background: var(--critical); color: #fff; }
+.badge.quiet { background: var(--surface-2); color: var(--text-2); }
 .badge.neutral { background: var(--surface-2); color: var(--text-2); }
 
 .tbl { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
