@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LA Rain — live rain &amp; floods in Los Angeles</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M16 3C16 3 6 15 6 21a10 10 0 0 0 20 0C26 15 16 3 16 3z' fill='%23338ced'/></svg>">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="map"></div>
+<canvas id="drops"></canvas>
+
+<!-- Brand + live status -->
+<header id="brand">
+  <div class="logo">
+    <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><path d="M16 3C16 3 6 15 6 21a10 10 0 0 0 20 0C26 15 16 3 16 3z" fill="currentColor"/></svg>
+    <div>
+      <h1>LA Rain</h1>
+      <div class="sub"><span id="live-dot" class="dot"></span><span id="live-text">connecting…</span></div>
+    </div>
+  </div>
+  <div class="hdr-buttons">
+    <button id="btn-tv" title="TV mode: tour the wettest spots (T)">TV</button>
+    <button id="btn-units" title="Switch inches / millimeters (U)">in</button>
+    <button id="btn-theme" title="Light / dark map">◐</button>
+    <button id="btn-panel" title="Show / hide panel (P)">☰</button>
+  </div>
+</header>
+
+<!-- Side panel -->
+<aside id="panel">
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="live" class="active">Live</button>
+    <button role="tab" data-tab="layers">Layers</button>
+    <button role="tab" data-tab="forecast">Forecaster</button>
+    <button role="tab" data-tab="sources">Sources</button>
+  </nav>
+
+  <section id="tab-live" class="tab active">
+    <div id="tiles" class="tiles"></div>
+    <div id="debris" class="debris"></div>
+    <h3>Live feed</h3>
+    <ol id="feed" class="feed"></ol>
+    <h3>Airports</h3>
+    <table id="asos" class="tbl"></table>
+  </section>
+
+  <section id="tab-layers" class="tab">
+    <h3>Rain</h3>
+    <label class="tog"><input type="checkbox" data-layer="rain" checked> Rain field <small>NOAA MRMS · ~1 km</small></label>
+    <label class="tog"><input type="checkbox" data-layer="drops" checked> Falling raindrops</label>
+    <label class="tog"><input type="checkbox" data-layer="gauges" checked> LA County rain gauges <small>tip-by-tip</small></label>
+    <label class="tog"><input type="checkbox" data-layer="asos"> Airport stations</label>
+    <label class="tog"><input type="checkbox" data-layer="radar"> Wide-area radar <small>RainViewer</small></label>
+    <h3>Flood</h3>
+    <label class="tog"><input type="checkbox" data-layer="alerts" checked> NWS flood alerts</label>
+    <label class="tog"><input type="checkbox" data-layer="otheralerts"> Other NWS alerts <small>wind, surf…</small></label>
+    <label class="tog"><input type="checkbox" data-layer="nwps" checked> River gauges <small>flood stage</small></label>
+    <label class="tog"><input type="checkbox" data-layer="usgs" checked> USGS stream gauges</label>
+    <label class="tog"><input type="checkbox" data-layer="flow"> LA County stream flow</label>
+    <label class="tog"><input type="checkbox" data-layer="burn" checked> Burn scars <small>debris-flow risk</small></label>
+    <label class="tog"><input type="checkbox" data-layer="chp" checked> CHP road incidents <small>weather-related</small></label>
+    <label class="tog"><input type="checkbox" data-layer="lsr" checked> Storm reports <small>spotters, CoCoRaHS</small></label>
+    <label class="tog"><input type="checkbox" data-layer="fema"> FEMA flood zones <small>zoom in</small></label>
+    <h3>Flash-flood index <small>replaces the rain colors</small></h3>
+    <div class="seg" id="flash-seg">
+      <button data-flash="" class="active">Off</button>
+      <button data-flash="ari" title="How rare is this rain? Average recurrence interval">Return period</button>
+      <button data-flash="ffg" title="Rain divided by flash-flood guidance (≥1 = flooding likely)">vs. guidance</button>
+      <button data-flash="crest" title="Modeled flash-flood unit streamflow">Modeled flow</button>
+    </div>
+    <h3>Fun</h3>
+    <label class="tog"><input type="checkbox" data-layer="landmarks" checked> Landmark weather</label>
+  </section>
+
+  <section id="tab-forecast" class="tab">
+    <div id="afd-meta" class="muted"></div>
+    <pre id="afd"></pre>
+  </section>
+
+  <section id="tab-sources" class="tab">
+    <p class="muted">Everything here is public data, refreshed automatically. Rain fields come from NOAA's Multi-Radar Multi-Sensor system (2-minute rain rate; radar-only accumulations). Gauges are ground truth.</p>
+    <table id="status" class="tbl"></table>
+    <p class="muted small">Map © <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors · tiles <a href="https://openfreemap.org" target="_blank">OpenFreeMap</a>. Rain: NOAA MRMS. Gauges & flow: LA County Public Works. Rivers: NOAA NWPS, USGS. Alerts & forecast: National Weather Service. Storm reports & airports: Iowa Environmental Mesonet. Roads: CHP. Burn scars: NIFC WFIGS. Flood zones: FEMA NFHL. Radar: RainViewer. Not for life-safety decisions — follow official warnings.</p>
+  </section>
+</aside>
+
+<!-- Time slider: continuous, past (left) -> now -> forecast (right) -->
+<div id="lever">
+  <div class="readout">
+    <button id="btn-play" title="Play through time (Space)">▶</button>
+    <div class="rtxt">
+      <div id="win-title">Rain right now</div>
+      <div id="win-sub" class="muted"></div>
+    </div>
+    <label class="mini" id="pile-wrap" hidden><input type="checkbox" id="pile"> pile up</label>
+    <div class="seg mode" id="mode-seg" title="Total: rain between then and now · Moment: rain at that instant (M)">
+      <button data-mode="total" class="active">Total</button><button data-mode="moment">Moment</button>
+    </div>
+    <button id="btn-season" class="chip" title="Season totals since Oct 1 (gauges)">Season</button>
+  </div>
+  <div id="track" tabindex="0" role="slider" aria-label="Time">
+    <div class="rail">
+      <div class="nodata nodata-l"></div><div class="nodata nodata-r"></div>
+      <div class="fill"></div>
+    </div>
+    <div class="now-mark"></div>
+    <div class="handle"><div class="bubble"></div></div>
+    <div class="ticks"></div>
+  </div>
+  <div id="legend"></div>
+</div>
+
+<div id="hover" hidden></div>
+
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

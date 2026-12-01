@@ -1,0 +1,18 @@
+[Unit]
+Description=LA Rain data server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=larain
+WorkingDirectory=/opt/larain
+Environment=PORT=8787
+Environment=HOST=127.0.0.1
+ExecStart=/opt/larain/.venv/bin/python server.py
+Restart=always
+RestartSec=5
+# GRIB decoding briefly needs a few hundred MB; keep the box from swapping to death
+MemoryMax=1500M
+
+[Install]
+WantedBy=multi-user.target

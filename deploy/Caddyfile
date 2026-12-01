@@ -1,0 +1,6 @@
+# Caddy terminates HTTPS (automatic Let's Encrypt certificate) and proxies to server.py.
+# Replace the hostname with your API hostname (DNS A record -> this server).
+api.example.org {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8787
+}
