@@ -1501,7 +1501,7 @@ loadManifest();
 Object.keys(LOADERS).forEach(loadFeed);
 loadStatus();
 render();
-setInterval(() => { if (!document.hidden) loadManifest(); }, 60000);
+setInterval(() => { if (!document.hidden) loadManifest(); }, 30000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { loadManifest(); loadStatus(); } });
 setInterval(() => !document.hidden && ["gauges", "chp", "alerts"].forEach(loadFeed), 120000);
 setInterval(() => !document.hidden && ["nwps", "usgs", "flow", "lsr", "asos"].forEach(loadFeed), 300000);

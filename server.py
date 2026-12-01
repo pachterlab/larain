@@ -1153,7 +1153,7 @@ def every(seconds, fn, *args, delay=0):
 
 def start_jobs():
     slow = [k for k in MRMS_PRODUCTS if k in USED and k not in FAST]
-    every(120, refresh_mrms, sorted(FAST))
+    every(30, refresh_mrms, sorted(FAST))  # cheap HEAD check; new radar every 2 min
     every(600, refresh_mrms, slow, delay=20)
     every(300, refresh_lac_gauges)
     every(300, refresh_lac_flow, delay=3)
