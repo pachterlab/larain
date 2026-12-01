@@ -1233,8 +1233,12 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*a, directory=STATIC, **kw)
 
     def log_message(self, fmt, *args):
-        if "/api/" in (args[0] if args else "") and " 200 " not in fmt % args:
-            log("http", fmt % args)
+        try:
+            msg = fmt % args
+            if "/api/" in str(args[0] if args else "") and " 200 " not in msg:
+                log("http", msg)
+        except Exception:
+            pass
 
     def send_json_bytes(self, gz, max_age=30, etag=None, ctype="application/json", cache=None, mtime=None):
         lm = email.utils.formatdate(int(mtime), usegmt=True) if mtime else None
