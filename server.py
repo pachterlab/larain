@@ -1228,6 +1228,176 @@ def start_jobs():
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
+from zoneinfo import ZoneInfo
+LA_TZ = ZoneInfo("America/Los_Angeles")
+
+
+# ---------------------------------------------------------------------------
+# Visitor stats (private, query-only). Every open, visible tab polls
+# /api/status every 30 s; each poll is counted by an anonymous daily ID
+# (salted hash of IP + browser; the salt changes every day, IPs are never stored).
+# ---------------------------------------------------------------------------
+class Stats:
+    LIVE_WINDOW = 75        # seconds: a tab polling every 30 s counts as "on the site"
+    SESSION_GAP = 1800      # a visitor seen again after 30 min = a new visit
+    BOT = re.compile(r"bot|spider|crawl|curl|wget|python|go-http|headless|monitor|uptime", re.I)
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.last_seen = {}                 # id -> ts (today's ids)
+        self.days = {}                      # date -> {...}
+        self.minutes = []                   # [(ts, concurrent)] last 48 h
+        self.day = None
+        self.salt = None
+        self.started = time.time()
+        try:
+            d = json.load(open(path))
+            self.days = d.get("days", {})
+            self.minutes = [tuple(x) for x in d.get("minutes", [])]
+            self.started = d.get("started", self.started)
+            if d.get("day") == self.today():
+                self.day, self.salt = d["day"], d["salt"]
+                self.last_seen = d.get("last_seen", {})
+        except Exception:
+            pass
+
+    @staticmethod
+    def today():
+        return dt.datetime.now(LA_TZ).strftime("%Y-%m-%d")
+
+    def _roll(self):
+        t = self.today()
+        if t != self.day:
+            self.day, self.salt, self.last_seen = t, os.urandom(16).hex(), {}
+        return self.days.setdefault(t, {"visitors": 0, "visits": 0, "peak": 0, "peakAt": None,
+                                        "hours": [0] * 24, "countries": {}, "mobile": 0})
+
+    def hit(self, headers, client_ip):
+        ua = headers.get("User-Agent") or ""
+        if not (headers.get("Origin") or headers.get("Referer")) or self.BOT.search(ua):
+            return
+        ip = headers.get("Cf-Connecting-Ip") or (headers.get("X-Forwarded-For") or client_ip).split(",")[0].strip()
+        now = time.time()
+        with self.lock:
+            day = self._roll()
+            vid = hashlib.sha256(f"{self.salt}|{ip}|{ua}".encode()).hexdigest()[:16]
+            prev = self.last_seen.get(vid)
+            hour = dt.datetime.now(LA_TZ).hour
+            if prev is None:
+                day["visitors"] += 1
+                c = headers.get("Cf-Ipcountry") or "??"
+                day["countries"][c] = day["countries"].get(c, 0) + 1
+                if re.search(r"Mobi|Android|iPhone", ua):
+                    day["mobile"] += 1
+            if prev is None or now - prev > self.SESSION_GAP:
+                day["visits"] += 1
+            if prev is None or dt.datetime.fromtimestamp(prev, LA_TZ).hour != hour:
+                day["hours"][hour] += 1
+            self.last_seen[vid] = now
+
+    def live(self, now=None):
+        now = now or time.time()
+        return sum(1 for t in self.last_seen.values() if now - t <= self.LIVE_WINDOW)
+
+    def tick(self):                         # once a minute
+        now = time.time()
+        with self.lock:
+            day = self._roll()
+            n = self.live(now)
+            self.minutes.append((int(now), n))
+            self.minutes = [m for m in self.minutes if now - m[0] <= 48 * 3600]
+            if n > day["peak"]:
+                day["peak"], day["peakAt"] = n, dt.datetime.now(LA_TZ).strftime("%H:%M")
+            snap = {"started": self.started, "day": self.day, "salt": self.salt,
+                    "last_seen": self.last_seen, "days": self.days, "minutes": self.minutes}
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(snap, f, separators=(",", ":"))
+        os.replace(tmp, self.path)
+
+    def report(self):
+        now = time.time()
+        with self.lock:
+            day = self._roll()
+            days = {k: {kk: vv for kk, vv in v.items()} for k, v in sorted(self.days.items())}
+            m = list(self.minutes)
+            live = self.live(now)
+            last5 = sum(1 for t in self.last_seen.values() if now - t <= 300)
+        allc = {}
+        for v in days.values():
+            for c, n in v["countries"].items():
+                allc[c] = allc.get(c, 0) + n
+        peak = max(m, key=lambda x: x[1]) if m else None
+        return {
+            "now": dt.datetime.now(LA_TZ).strftime("%Y-%m-%d %H:%M %Z"),
+            "onSiteNow": live,
+            "activeLast5min": last5,
+            "today": days.get(self.day),
+            "totals": {"since": dt.datetime.fromtimestamp(self.started, LA_TZ).strftime("%Y-%m-%d %H:%M"),
+                       "visitorDays": sum(v["visitors"] for v in days.values()),
+                       "visits": sum(v["visits"] for v in days.values()),
+                       "peakOnSite": max([v["peak"] for v in days.values()] or [0])},
+            "peak48h": {"onSite": peak[1], "at": dt.datetime.fromtimestamp(peak[0], LA_TZ).strftime("%Y-%m-%d %H:%M")} if peak else None,
+            "countries": dict(sorted(allc.items(), key=lambda x: -x[1])),
+            "days": days,
+            "lastHourByMinute": [n for t, n in m if now - t <= 3600],
+        }
+
+    def text(self):
+        r = self.report()
+        t = r["today"] or {}
+        tot = r["totals"]
+        out = [f"LA Rain visitors — {r['now']}",
+               "",
+               f"On the site right now:  {r['onSiteNow']}",
+               f"Active in last 5 min:   {r['activeLast5min']}",
+               "",
+               f"Today:  {t.get('visitors', 0)} visitors · {t.get('visits', 0)} visits · peak {t.get('peak', 0)} at once"
+               + (f" ({t['peakAt']})" if t.get("peakAt") else ""),
+               f"Total since {tot['since']}:  {tot['visitorDays']} visitor-days · {tot['visits']} visits · peak {tot['peakOnSite']} at once",
+               "",
+               "By day (visitors / visits / peak at once / mobile):"]
+        for d, v in sorted(r["days"].items(), reverse=True)[:30]:
+            out.append(f"  {d}   {v['visitors']:>6} {v['visits']:>7} {v['peak']:>6} {v['mobile']:>7}")
+        if t:
+            out += ["", "Today by hour (visitors active that hour, LA time):"]
+            mx = max(t["hours"]) or 1
+            for h, n in enumerate(t["hours"]):
+                if n:
+                    out.append(f"  {h:02d}:00 {n:>6} " + "█" * max(1, round(30 * n / mx)))
+        out += ["", "Countries (visitor-days): " + ", ".join(f"{c} {n}" for c, n in list(r["countries"].items())[:12]),
+                "",
+                "Counts tabs that are open and visible (background tabs pause). One visitor = one",
+                "browser on one network per day; IPs are never stored. Add &format=json for raw data."]
+        return "\n".join(out) + "\n"
+
+
+def stats_key():
+    k = os.environ.get("STATS_KEY")
+    if k:
+        return k
+    p = os.path.join(ROOT, "stats.key")
+    if not os.path.exists(p):
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, base64.urlsafe_b64encode(os.urandom(18)))
+        os.close(fd)
+    return open(p).read().strip()
+
+
+stats = Stats(os.path.join(ROOT, "stats.json"))
+STATS_KEY = None
+
+
+def stats_loop():
+    while True:
+        time.sleep(60)
+        try:
+            stats.tick()
+        except Exception as e:
+            log("stats", e)
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=STATIC, **kw)
@@ -1282,8 +1452,25 @@ class Handler(SimpleHTTPRequestHandler):
                     ok = bool(history) and (dt.datetime.now(dt.timezone.utc) - max(history)).total_seconds() < 900
                     return self.send_obj({"ok": ok}, 0)
                 if name == "status":
-                    return self.send_obj({"feeds": status, "now": time.time(),
-                                          "bbox": [LON_W, LAT_S, LON_E, LAT_N]}, 5)
+                    stats.hit(self.headers, self.client_address[0])
+                    # private: the CDN must pass every poll through so open tabs can be counted
+                    return self.send_json_bytes(gzip.compress(json.dumps(
+                        {"feeds": status, "now": time.time(), "bbox": [LON_W, LAT_S, LON_E, LAT_N]},
+                        separators=(",", ":")).encode()), cache="private, max-age=5")
+                if name == "stats":
+                    if not STATS_KEY or q.get("key", [""])[0] != STATS_KEY:
+                        return self.send_error(404, "not found")
+                    if q.get("format", [""])[0] == "json":
+                        body, ctype = json.dumps(stats.report(), indent=1).encode(), "application/json"
+                    else:
+                        body, ctype = stats.text().encode(), "text/plain; charset=utf-8"
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Cache-Control", "no-store, private")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if name == "gauge":
                     gid = q.get("id", [""])[0]
                     if not re.fullmatch(r"\d{3,10}", gid):
@@ -1334,6 +1521,9 @@ def main():
     import multiprocessing as mp
     _pool = ProcessPoolExecutor(2, mp_context=mp.get_context("spawn"))
     srv = ThreadingHTTPServer((os.environ.get("HOST", "127.0.0.1"), PORT), Handler)
+    global STATS_KEY
+    STATS_KEY = stats_key()
+    threading.Thread(target=stats_loop, daemon=True).start()
     log(f"LA Rain on http://localhost:{PORT}")
     start_jobs()
     try:
