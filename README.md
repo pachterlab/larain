@@ -45,7 +45,7 @@ open http://localhost:8787
 ## How it works
 
 `server.py` (stdlib HTTP + numpy/pygrib) polls each feed on its own schedule, crops MRMS CONUS
-GRIB2 grids to the LA box (33.55–34.85°N, 119.25–117.35°W, 191×131 cells), packs them as
+GRIB2 grids to the greater-LA box (33.25–34.95°N, 119.95–116.8°W, 316×171 cells), packs them as
 uint16 and serves small gzipped JSON at `/api/*`. GRIB decoding runs in worker processes.
 `/api/status` reports each feed's health. The frontend (`docs/`, also served by GitHub Pages) is plain JS + MapLibre GL.
 It renders the rain field itself into a canvas, so hovering and clicking read actual values.

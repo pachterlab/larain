@@ -38,8 +38,8 @@ STATIC = os.path.join(ROOT, "docs")
 UA = "LARain/1.0 (+https://pachterlab.github.io/larain)"
 
 # Region of interest: Ventura -> LA -> Orange County -> western Inland Empire
-LAT_N, LAT_S = 34.85, 33.55
-LON_W, LON_E = -119.9, -117.35   # Goleta/Santa Barbara edge -> Ventura -> LA -> OC -> Inland Empire
+LAT_N, LAT_S = 34.95, 33.25   # Antelope Valley/Grapevine -> Catalina, San Clemente, Temecula
+LON_W, LON_E = -119.95, -116.8   # Goleta/Santa Barbara -> Ventura -> LA -> OC -> Inland Empire, Big Bear, Banning
 # Grid version: part of every frame id and cache path, so cached frames never mix grid shapes
 GV = "g" + hashlib.sha1(f"{LAT_N},{LAT_S},{LON_W},{LON_E}".encode()).hexdigest()[:4]
 RES = 0.01
