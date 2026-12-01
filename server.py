@@ -1042,7 +1042,8 @@ CHP_WEATHER = re.compile(r"\b(FLOOD\w*|WATER|MUD\w*|DEBRIS|ROCKS?|SLIDE|MUDSLIDE
 
 def refresh_chp():
     try:
-        x = fetch("https://media.chp.ca.gov/sa_xml/sa.xml", timeout=40)
+        # cache-buster: some CHP front ends hand out hours-old copies of sa.xml otherwise
+        x = fetch(f"https://media.chp.ca.gov/sa_xml/sa.xml?t={int(time.time())}", timeout=40)
         feats = []
         for center in re.split(r"<Dispatch ID = ", x)[1:]:
             cid = center[1:5]
