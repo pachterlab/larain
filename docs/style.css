@@ -238,3 +238,8 @@ body.tv #lever { width: min(760px, calc(100vw - 32px)); }
   .logo .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46vw; display: block; }
   .lm span:not(.e) { display: none; }
 }
+
+/* GitHub link (bottom-right, next to the map credits) */
+.gh-link a { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
+  color: var(--text-2); background: var(--surface); border: 1px solid var(--line); text-decoration: none; backdrop-filter: blur(6px); }
+.gh-link a:hover { color: var(--text); }
