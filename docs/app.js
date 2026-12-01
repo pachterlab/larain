@@ -725,18 +725,17 @@ function setSrc(id, data) { const s = styleReady && map.getSource(id); if (s) s.
 // Gauges & other map sources
 // ---------------------------------------------------------------------------
 // Gauge total for an arbitrary window, interpolated between LA County's reported durations
-function gaugeWindow(g, min) {
-  if (min < 15) return g.in["15m"] == null ? null : { v: g.in["15m"] * min / 15, approx: true };
-  for (let i = 0; i < LAC_ANCH.length; i++) {
-    const [m, k] = LAC_ANCH[i];
-    if (Math.abs(min - m) < 0.5) return g.in[k] == null ? null : { v: g.in[k], approx: false };
-    if (min < m && i > 0) {
-      const [m0, k0] = LAC_ANCH[i - 1], a = g.in[k0], b = g.in[k];
-      if (a == null || b == null) return null;
-      return { v: a + (b - a) * (min - m0) / (m - m0), approx: true };
-    }
+function gaugeWindow(g, min) { // networks report different durations: interpolate between the ones present
+  const pts = LAC_ANCH.filter(([, k]) => g.in[k] != null).map(([m, k]) => [m, g.in[k]]);
+  if (!pts.length) return null;
+  const exact = pts.find(([m]) => Math.abs(m - min) < 0.5);
+  if (exact) return { v: exact[1], approx: false };
+  if (min < pts[0][0]) return { v: pts[0][1] * min / pts[0][0], approx: true };
+  for (let i = 1; i < pts.length; i++) if (min < pts[i][0]) {
+    const [m0, a] = pts[i - 1], [m1, b] = pts[i];
+    return { v: a + (b - a) * (min - m0) / (m1 - m0), approx: true };
   }
-  return g.in["7d"] == null ? null : { v: g.in["7d"], approx: false };
+  return { v: pts[pts.length - 1][1], approx: true };
 }
 function updateGauges() {
   const G = S.data.gauges; if (!G) return;
@@ -982,12 +981,19 @@ function spark(el, pts, fmt, opts = {}) {
   svg.addEventListener("pointerleave", () => g.style.display = "none");
 }
 function gaugeGrid(inObj) {
-  const keys = ["15m", "30m", "1h", "3h", "6h", "12h", "24h", "48h", "72h", "7d", "season", "seasonAvg"];
+  const keys = ["15m", "30m", "1h", "3h", "6h", "12h", "24h", "48h", "72h", "96h", "7d", "season", "seasonAvg"];
   return `<div class="grid">${keys.filter(k => k in inObj).map(k => `<div><div class="k">${LAC_LABEL[k]}</div><div class="v">${inObj[k] == null ? "–" : fmtIn(inObj[k])}</div></div>`).join("")}</div>`;
 }
 function popupGauge(id) {
   const g = S.data.gauges.gauges.find(x => x.id === id); if (!g) return;
   const pct = g.in.season != null && g.in.seasonAvg ? Math.round(g.in.season / g.in.seasonAvg * 100) : null;
+  if (g.src !== "lac") { // regional gauge (Ventura County aggregate): totals only
+    openPopup([g.lon, g.lat], `<h4>${esc(g.name)}</h4>
+      <div class="sub">${esc(g.net || "Rain gauge")}${g.site ? " · " + esc(g.site) : ""}${g.last ? " · reported " + clock(g.last + "-08:00") : ""}</div>
+      ${gaugeGrid(g.in)}${g.burnArea ? `<div class="small"><span class="badge serious">Burn area</span> gauge used for debris-flow thresholds</div>` : ""}
+      <div class="small muted">Via Ventura County Watershed Protection's regional rain map (provisional data).</div>`);
+    return;
+  }
   openPopup([g.lon, g.lat], `<h4>${esc(g.name)}</h4>
     <div class="sub">LA County rain gauge #${esc(g.id)}${pct != null ? ` · ${pct}% of a normal season so far` : ""}</div>
     ${gaugeGrid(g.in)}
@@ -1314,7 +1320,7 @@ function updateAfd() {
 }
 const FEED_NAMES = { "mrms:rate": "Rain rate (MRMS)", "history": "3-hour radar history", "hourly": "7-day hourly archive", "nowcast": "Radar nowcast (0–2 h)", "hrrr": "HRRR forecast (to 18 h)",
   "mrms:q1h": "1-hour total", "mrms:ari": "Return period (FLASH)", "mrms:ffg": "Flood guidance ratio (FLASH)", "mrms:crest": "Modeled flash flow (FLASH)",
-  "lacounty:gauges": "LA County rain gauges", "lacounty:flow": "LA County stream flow", "nwps": "NWS river gauges", "usgs": "USGS stream gauges", "nws:alerts": "NWS alerts",
+  "lacounty:gauges": "LA County rain gauges", "vc:gauges": "Regional gauges (Ventura Co. aggregate)", "lacounty:flow": "LA County stream flow", "nwps": "NWS river gauges", "usgs": "USGS stream gauges", "nws:alerts": "NWS alerts",
   "nws:afd": "Forecast discussion", "iem:lsr": "Storm reports", "chp": "CHP incidents", "asos": "Airport stations", "burn": "Burn scars" };
 function updateStatus() {
   const f = S.status.feeds || {};

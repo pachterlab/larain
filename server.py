@@ -795,15 +795,66 @@ def refresh_lac_gauges():
                 "name": unjs(full.group(1) if full else (short.group(1) if short else gid)).replace(" Precip", ""),
                 "short": unjs(short.group(1)) if short else None,
                 "lat": float(mll.group(1)), "lon": float(mll.group(2)),
-                "in": vals,
+                "in": vals, "src": "lac", "net": "LA County Public Works",
             }
-        store.put("gauges", {"source": "LA County Public Works ALERT network",
-                             "unit": "in", "updated": time.time(),
-                             "gauges": list(gauges.values())})
-        set_status("lacounty:gauges", True, extra={"count": len(gauges)})
+        GAUGES["lac"] = list(gauges.values())
+        publish_gauges()
+        if gauges:
+            set_status("lacounty:gauges", True, extra={"count": len(gauges)})
+        else:
+            set_status("lacounty:gauges", False, "page returned no gauge data (using regional copy)")
     except Exception as e:
         set_status("lacounty:gauges", False, e)
         log("lac gauges error", e)
+
+
+# ---------------------------------------------------------------------------
+# Regional gauges: Ventura County Watershed Protection's public rain map aggregates
+# Ventura, San Bernardino, Santa Barbara, Army Corps, RAWS, USGS... gauges.
+# ---------------------------------------------------------------------------
+VC_RAIN = "https://hydrology.venturacounty.gov/fws/data/json/currain.geojson"
+VC_KEYS = {"m15": "15m", "m30": "30m", "h1": "1h", "h3": "3h", "h6": "6h", "h12": "12h", "h24": "24h",
+           "d2": "48h", "d4": "96h", "d7": "7d", "sea": "season"}
+GAUGES = {"lac": [], "vc": [], "vc_la": []}
+
+
+def refresh_vc_gauges():
+    try:
+        d = fetch_json(f"{VC_RAIN}?cache={int(time.time())}", timeout=60)
+        out, la = [], []
+        for f in d.get("features", []):
+            p = f.get("properties") or {}
+            lon, lat = (f.get("geometry") or {}).get("coordinates", [None, None])[:2]
+            if lat is None or not in_bbox(lat, lon):
+                continue
+            net = p.get("station_type_name") or ""
+            if "Inactive" in net:
+                continue
+            age = p.get("age_hours")
+            if age is None or age > 6:
+                continue  # stale gauge
+            vals = {}
+            for k, key in VC_KEYS.items():
+                v = p.get(k)
+                vals[key] = float(v) if isinstance(v, (int, float)) and v >= 0 else None
+            g = {"id": f"vc{p.get('id')}", "name": (p.get("name") or p.get("site") or "").strip(),
+                 "lat": lat, "lon": lon, "in": vals, "src": "vc", "net": net.replace(" (SHEF)", "").replace(" (GOES)", ""),
+                 "site": p.get("site"), "last": p.get("last_rpt"), "burnArea": bool(p.get("fire_threshold"))}
+            # LA County gauges come straight from LA County (with tip history); these are the fallback
+            (la if net.startswith("Los Angeles County") else out).append(g)
+        GAUGES["vc"], GAUGES["vc_la"] = out, la
+        publish_gauges()
+        set_status("vc:gauges", True, extra={"count": len(out)})
+    except Exception as e:
+        set_status("vc:gauges", False, e)
+        log("vc gauges error", e)
+
+
+def publish_gauges():
+    # LA County's own page sometimes comes back without its gauge data: fall back to the regional copy
+    allg = (GAUGES["lac"] if len(GAUGES["lac"]) > 20 else GAUGES["vc_la"]) + GAUGES["vc"]
+    store.put("gauges", {"source": "LA County Public Works ALERT network; Ventura County Watershed Protection regional rain map",
+                         "unit": "in", "updated": time.time(), "gauges": allg})
 
 
 def refresh_lac_flow():
@@ -1158,6 +1209,7 @@ def start_jobs():
     every(30, refresh_mrms, sorted(FAST))  # cheap HEAD check; new radar every 2 min
     every(600, refresh_mrms, slow, delay=20)
     every(300, refresh_lac_gauges)
+    every(300, refresh_vc_gauges, delay=2)
     every(300, refresh_lac_flow, delay=3)
     every(300, refresh_nwps, delay=2)
     every(300, refresh_usgs, delay=4)
