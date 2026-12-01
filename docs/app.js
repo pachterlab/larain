@@ -57,6 +57,7 @@ const LANDMARKS = [
   ["Disneyland", 33.8121, -117.9190], ["The Getty", 34.0780, -118.4741], ["Rose Bowl", 34.1613, -118.1676],
   ["Port of LA", 33.7361, -118.2626], ["Malibu", 34.0259, -118.7798], ["Pasadena", 34.1478, -118.1445],
   ["Long Beach", 33.7701, -118.1937], ["Mt. Wilson", 34.2235, -118.0617],
+  ["Ventura Pier", 34.2747, -119.2905], ["Ojai", 34.4480, -119.2429], ["Santa Barbara", 34.4208, -119.6982],
 ];
 
 // ---------------------------------------------------------------------------
@@ -1390,9 +1391,15 @@ async function loadManifest() {
   try {
     const m = await getJSON(API + "/api/manifest");
     if (!m.grid || !m.grid.nx) return;
-    const first = !S.grid;
+    const first = !S.grid, reshaped = S.grid && (S.grid.nx !== m.grid.nx || S.grid.ny !== m.grid.ny || S.grid.west !== m.grid.west);
     S.grid = m.grid;
-    if (first) { setupCanvas(); ensureRainLayer(); }
+    if (reshaped) { // server switched to a new grid: drop old frames and rebuild the rain layer
+      FR.clear(); S.manifestVer = ""; S.products = {}; smoothBuf = null;
+      if (map.getLayer("rain")) map.removeLayer("rain");
+      if (map.getSource("rain")) map.removeSource("rain");
+      if (S.data.burn) { delete S.data.burn._cells; S.data.burn.features.forEach(f => delete f._cells); }
+    }
+    if (first || reshaped) { setupCanvas(); ensureRainLayer(); }
     const ck = JSON.stringify(m.codec);
     if (ck !== codecKey) { buildLUT8(m.codec); codecKey = ck; FR.clear(); }
     const K = m.kinds || {};

@@ -39,7 +39,9 @@ UA = "LARain/1.0 (+https://pachterlab.github.io/larain)"
 
 # Region of interest: Ventura -> LA -> Orange County -> western Inland Empire
 LAT_N, LAT_S = 34.85, 33.55
-LON_W, LON_E = -119.25, -117.35
+LON_W, LON_E = -119.9, -117.35   # Goleta/Santa Barbara edge -> Ventura -> LA -> OC -> Inland Empire
+# Grid version: part of every frame id and cache path, so cached frames never mix grid shapes
+GV = "g" + hashlib.sha1(f"{LAT_N},{LAT_S},{LON_W},{LON_E}".encode()).hexdigest()[:4]
 RES = 0.01
 HISTORY_HOURS = 3
 HOURLY_DAYS = 7          # hourly gauge-corrected totals kept for the continuous time slider
@@ -325,7 +327,7 @@ def refresh_mrms(keys):
                 add_history_frame(valid, arr)
                 threading.Thread(target=compute_nowcast, daemon=True).start()
             elif key in ("ari", "ffg", "crest"):
-                fid = f"p{key}-{valid:%Y%m%d%H%M%S}"
+                fid = f"p{GV}{key}-{valid:%Y%m%d%H%M%S}"
                 frames.put(fid, arr)
                 old = products_meta.get(key)
                 products_meta[key] = {"id": fid, "valid": valid.isoformat(), "label": label, "unit": unit}
@@ -345,7 +347,7 @@ history_lock = threading.Lock()
 
 
 def add_history_frame(valid, arr, publish=True):
-    fid = f"r{valid:%Y%m%d%H%M%S}"
+    fid = f"r{GV}-{valid:%Y%m%d%H%M%S}"
     frames.put(fid, arr)
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=HISTORY_HOURS, minutes=5)
     with history_lock:
@@ -418,11 +420,11 @@ hourly_lock = threading.Lock()
 
 
 def _hourly_path(end, src):
-    return os.path.join(CACHE, "hourly", f"{end.strftime('%Y%m%d-%H')}.{src}.npy")
+    return os.path.join(CACHE, "hourly-" + GV, f"{end.strftime('%Y%m%d-%H')}.{src}.npy")
 
 
 def load_hourly_cache():
-    d = os.path.join(CACHE, "hourly")
+    d = os.path.join(CACHE, "hourly-" + GV)
     os.makedirs(d, exist_ok=True)
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=HOURLY_DAYS, hours=1)
     for fn in os.listdir(d):
@@ -437,7 +439,7 @@ def load_hourly_cache():
         if cur and cur["src"] == "p2":
             continue
         a = np.load(os.path.join(d, fn))
-        fid = f"h{end:%Y%m%d%H}{m.group(2)}"
+        fid = f"h{GV}-{end:%Y%m%d%H}{m.group(2)}"
         frames.put(fid, np.where(a == 65535, -1, a / 100.0))
         hourly[end] = {"src": m.group(2), "id": fid}
     log(f"hourly cache: {len(hourly)} hours")
@@ -476,7 +478,7 @@ def refresh_hourly():
                     os.unlink(_hourly_path(end, "ro"))
                 except FileNotFoundError:
                     pass
-            fid = f"h{end:%Y%m%d%H}{src}"
+            fid = f"h{GV}-{end:%Y%m%d%H}{src}"
             frames.put(fid, arr)
             with hourly_lock:
                 hourly[end] = {"src": src, "id": fid}
@@ -716,7 +718,7 @@ def refresh_hrrr():
         hrrr_state.update({"cycle": cycle, "frames": hf})
     meta = []
     for tend, arr in hf:
-        fid = f"x{cycle:%Y%m%d%H}-{tend:%Y%m%d%H%M}"
+        fid = f"x{GV}-{cycle:%Y%m%d%H}-{tend:%Y%m%d%H%M}"
         frames.put(fid, np.where(arr < 0.1, 0, arr), factor=3)  # HRRR is 3 km: send it at 3 km
         meta.append({"id": fid, "t": tend.isoformat(), "dur": 15, "src": "hrrr", "f": 3})
     frames.set_kind("hrrr", meta, cycle=cycle.isoformat())
@@ -748,7 +750,7 @@ def publish_forecast():
         h = hrrr_at(tend - dt.timedelta(minutes=2.5))
         w = 0.0 if h is None else min(1.0, max(0.0, (L - 30) / 90))
         rate = nc[L] if w == 0 else (1 - w) * nc[L] + w * h
-        fid = f"n{tag}-{L:03d}"
+        fid = f"n{GV}-{tag}-{L:03d}"
         frames.put(fid, np.where(rate < 0.1, 0, rate), factor=2)  # blurred field: 2 km is plenty
         meta.append({"id": fid, "t": tend.isoformat(), "dur": 5, "src": "nowcast" if w < 0.5 else "blend", "f": 2})
     frames.set_kind("nowcast", meta, anchor=nc_t.isoformat(), motion=motion)
