@@ -67,3 +67,7 @@ ground truth. The debris-flow highlight is a rough screen against typical USGS t
   origin Cache-Control" on `api.larain.info`). Frames are immutable (cached 1 year);
   manifest/feeds `s-maxage=15`.
 - **Update the server:** `scp server.py root@<ip>:/opt/larain/ && ssh root@<ip> 'systemctl restart larain'`.
+
+## License
+
+BSD 2-Clause — see [LICENSE](LICENSE). Data belongs to its respective providers (see above).
