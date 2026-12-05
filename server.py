@@ -1342,6 +1342,11 @@ def refresh_fire():
             p = f["properties"]
             if not f.get("geometry"):
                 continue
+            disc, mapped = (p.get("attr_FireDiscoveryDateTime") or 0) / 1000, (p.get("poly_PolygonDateTime") or 0) / 1000
+            if (p.get("attr_PercentContained") or 0) >= 100 and now - max(disc, mapped) > 7 * 86400:
+                continue  # the "current" service keeps finished fires for months; those belong with the burn scars
+            if now - disc > 120 * 86400:
+                continue
             perims.append({"type": "Feature", "geometry": f["geometry"], "properties": {
                 "id": p.get("attr_UniqueFireIdentifier"), "name": (p.get("poly_IncidentName") or "").strip().title(),
                 "acres": round(p.get("poly_GISAcres") or 0), "contained": p.get("attr_PercentContained"),
