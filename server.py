@@ -7,6 +7,7 @@ plus the static frontend in ./static.
     .venv/bin/python server.py            # http://localhost:8787
 """
 import base64
+import csv
 import shutil
 import datetime as dt
 import email.utils
@@ -1247,6 +1248,168 @@ def refresh_burn():
 
 
 # ---------------------------------------------------------------------------
+# Fires: active incidents (NIFC WFIGS + CAL FIRE), current perimeters (NIFC), and
+# satellite hot spots (NASA FIRMS, VIIRS on NOAA-20 / NOAA-21 / Suomi NPP, last 24 h).
+# Refineries, landfills and power plants show up as hot spots night after night, so a spot
+# seen on 3+ different days in the past week, away from any known fire, is flagged "static".
+# ---------------------------------------------------------------------------
+WFIGS = "https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services"
+CALFIRE = "https://incidents.fire.ca.gov/umbraco/api/IncidentApi/List?inactive=false"
+FIRMS = "https://firms.modaps.eosdis.nasa.gov/data/active_fire"
+FIRMS_SATS = [("noaa-20-viirs-c2", "J1_VIIRS_C2"), ("noaa-21-viirs-c2", "J2_VIIRS_C2"), ("suomi-npp-viirs-c2", "SUOMI_VIIRS_C2")]
+FIRE_PAD = 0.3
+fire_state = {"week": {}, "week_t": 0}  # FIRMS 7-day detections, refreshed every 3 h, for the static-source test
+try:  # landfills, refineries, thermal power plants, flares... from OpenStreetMap: [lat, lon, radius_m, name, kind]
+    STATIC_HEAT = json.load(open(os.path.join(ROOT, "static_heat.json")))
+except Exception:
+    STATIC_HEAT = []
+STATIC_RANK = {"landfill": 0, "refinery": 0, "gas flare": 0, "power plant": 1, "oil field": 1, "industrial plant": 1}
+
+
+def _static_site(la, lo):
+    """The mapped heat source a hot spot most likely is (within its outline + 500 m), or None."""
+    best = None
+    for s in STATIC_HEAT:
+        if abs(s[0] - la) > 0.05 or abs(s[1] - lo) > 0.06:
+            continue
+        m = math.hypot((lo - s[1]) * 111320 * math.cos(math.radians(la)), (la - s[0]) * 110540) - s[2]
+        if m < 500:
+            key = (STATIC_RANK.get(s[4], 2), max(m, 0), -s[2])  # inside two outlines: name the bigger site
+            if best is None or key < best[0]:
+                best = (key, s)
+    return best and {"name": best[1][3], "kind": best[1][4]}
+
+
+def _firms(sat, fn, span):
+    rows = []
+    txt = fetch(f"{FIRMS}/{sat}/csv/{fn}_USA_contiguous_and_Hawaii_{span}.csv", timeout=90)
+    for r in csv.DictReader(io.StringIO(txt)):
+        try:
+            la, lo = float(r["latitude"]), float(r["longitude"])
+        except (KeyError, ValueError):
+            continue
+        if in_bbox(la, lo, FIRE_PAD):
+            rows.append(r)
+    return rows
+
+
+def _miles(la1, lo1, la2, lo2):
+    return math.hypot((lo1 - lo2) * 69.17 * math.cos(math.radians(la1)), (la1 - la2) * 69.17)
+
+
+def refresh_fire():
+    errs = []
+    ms = lambda v: dt.datetime.fromtimestamp(v / 1000, dt.timezone.utc).isoformat() if v else None
+    env = {"geometry": f"{LON_W - FIRE_PAD},{LAT_S - FIRE_PAD},{LON_E + FIRE_PAD},{LAT_N + FIRE_PAD}",
+           "geometryType": "esriGeometryEnvelope", "inSR": "4326", "spatialRel": "esriSpatialRelIntersects", "outSR": "4326"}
+    now = time.time()
+    incidents, perims = [], []
+    try:
+        q = dict(env, where="FireOutDateTime IS NULL", f="json", outFields=",".join((
+            "UniqueFireIdentifier", "IncidentName", "IncidentTypeCategory", "IncidentSize", "PercentContained", "FireDiscoveryDateTime",
+            "ContainmentDateTime", "ControlDateTime", "FireCause", "POOCounty", "IncidentShortDescription", "TotalIncidentPersonnel",
+            "ModifiedOnDateTime_dt")))
+        for f in fetch_json(f"{WFIGS}/WFIGS_Incident_Locations_Current/FeatureServer/0/query?" + urllib.parse.urlencode(q), timeout=60).get("features", []):
+            a, g = f["attributes"], f.get("geometry") or {}
+            if g.get("x") is None:
+                continue
+            disc = (a.get("FireDiscoveryDateTime") or 0) / 1000
+            size = a.get("IncidentSize")
+            rx = a.get("IncidentTypeCategory") == "RX"
+            # the "current" service keeps small fires for a while after they're out; keep recent ones and big uncontained ones
+            upd = (a.get("ModifiedOnDateTime_dt") or 0) / 1000
+            if rx and now - disc > 3 * 86400:
+                continue
+            if (size or 0) < 10 and now - disc > 2 * 86400:  # small dispatches linger in the feed after they're out
+                continue
+            if now - disc > 14 * 86400 and (now - upd > 7 * 86400 or (a.get("PercentContained") or 0) >= 100):
+                continue
+            if now - disc > 30 * 86400 and a.get("PercentContained") is None:  # old fire nobody reports containment for
+                continue
+            name = (a.get("IncidentName") or "").strip()
+            incidents.append({"id": a.get("UniqueFireIdentifier") or name, "name": name.title() if not re.match(r"^[A-Z]{3}-\d+$", name) else name,
+                              "rx": rx, "lat": round(g["y"], 5), "lon": round(g["x"], 5), "acres": size,
+                              "contained": a.get("PercentContained"), "start": ms(a.get("FireDiscoveryDateTime")),
+                              "updated": ms(a.get("ModifiedOnDateTime_dt")), "cause": a.get("FireCause"),
+                              "county": a.get("POOCounty"), "desc": a.get("IncidentShortDescription"),
+                              "personnel": a.get("TotalIncidentPersonnel"), "src": "NIFC"})
+    except Exception as e:
+        errs.append(f"NIFC incidents: {e}")
+    try:
+        q = dict(env, where="1=1", f="geojson", geometryPrecision="4", maxAllowableOffset="0.0005",
+                 outFields="poly_IncidentName,poly_GISAcres,attr_PercentContained,attr_FireDiscoveryDateTime,attr_UniqueFireIdentifier,poly_PolygonDateTime")
+        for f in fetch_json(f"{WFIGS}/WFIGS_Interagency_Perimeters_Current/FeatureServer/0/query?" + urllib.parse.urlencode(q), timeout=90).get("features", []):
+            p = f["properties"]
+            if not f.get("geometry"):
+                continue
+            perims.append({"type": "Feature", "geometry": f["geometry"], "properties": {
+                "id": p.get("attr_UniqueFireIdentifier"), "name": (p.get("poly_IncidentName") or "").strip().title(),
+                "acres": round(p.get("poly_GISAcres") or 0), "contained": p.get("attr_PercentContained"),
+                "start": ms(p.get("attr_FireDiscoveryDateTime")), "mapped": ms(p.get("poly_PolygonDateTime"))}})
+    except Exception as e:
+        errs.append(f"NIFC perimeters: {e}")
+    try:  # CAL FIRE: named incidents with acres / containment and a page to link to
+        for c in fetch_json(CALFIRE, timeout=40):
+            la, lo = c.get("Latitude"), c.get("Longitude")
+            if la is None or lo is None or not in_bbox(la, lo, FIRE_PAD) or not c.get("IsActive", True):
+                continue
+            nm = re.sub(r"\s+fire$", "", (c.get("Name") or "").strip(), flags=re.I)
+            rec = {"id": "calfire:" + str(c.get("UniqueId") or nm), "name": nm, "rx": False, "lat": round(la, 5), "lon": round(lo, 5),
+                   "acres": c.get("AcresBurned"), "contained": c.get("PercentContained"), "start": c.get("Started"),
+                   "updated": c.get("Updated"), "county": c.get("County"), "desc": c.get("Location"),
+                   "url": ("https://www.fire.ca.gov" + c["Url"]) if (c.get("Url") or "").startswith("/") else c.get("Url"), "src": "CAL FIRE"}
+            twin = next((i for i in incidents if _miles(i["lat"], i["lon"], la, lo) < 4 and
+                         (nm.lower() in i["name"].lower() or i["name"].lower() in nm.lower())), None)
+            if twin:  # same fire in both: CAL FIRE's numbers are usually fresher
+                for k in ("acres", "contained", "url", "desc"):
+                    if rec.get(k) is not None:
+                        twin[k] = rec[k]
+                twin["src"] = "NIFC · CAL FIRE"
+            else:
+                incidents.append(rec)
+    except Exception as e:
+        errs.append(f"CAL FIRE: {e}")
+    spots = []
+    try:
+        if now - fire_state["week_t"] > 3 * 3600:
+            week = {}
+            for sat, fn in FIRMS_SATS:
+                for r in _firms(sat, fn, "7d"):
+                    k = (round(float(r["latitude"]) / 0.01), round(float(r["longitude"]) / 0.01))
+                    week.setdefault(k, set()).add(r["acq_date"])
+            fire_state.update(week=week, week_t=now)
+        week = fire_state["week"]
+        for sat, fn in FIRMS_SATS:
+            for r in _firms(sat, fn, "24h"):
+                la, lo = float(r["latitude"]), float(r["longitude"])
+                t = dt.datetime.strptime(r["acq_date"] + r["acq_time"].zfill(4), "%Y-%m-%d%H%M").replace(tzinfo=dt.timezone.utc)
+                ki, kj = round(la / 0.01), round(lo / 0.01)
+                days = set()
+                for di in (-1, 0, 1):
+                    for dj in (-1, 0, 1):
+                        days |= week.get((ki + di, kj + dj), set())
+                near_fire = any(_miles(i["lat"], i["lon"], la, lo) < 3 for i in incidents if not i["rx"])
+                frp = float(r.get("frp") or 0)
+                site = _static_site(la, lo)
+                spots.append({"lat": round(la, 4), "lon": round(lo, 4), "t": t.isoformat(), "sat": r.get("satellite"),
+                              "conf": r.get("confidence"), "frp": frp, "night": r.get("daynight") == "N",
+                              "days7": len(days), "site": site,
+                              "static": not near_fire and (len(days) >= 3 or (site is not None and frp < 15))})
+    except Exception as e:
+        errs.append(f"FIRMS: {e}")
+    if errs and not (incidents or perims or spots):
+        set_status("fire", False, "; ".join(errs))
+        log("fire error", errs)
+        return
+    incidents.sort(key=lambda i: -(i["acres"] or 0))
+    store.put("fire", {"source": "NIFC WFIGS (incidents, perimeters) · CAL FIRE · NASA FIRMS VIIRS hot spots",
+                       "updated": now, "incidents": incidents, "perimeters": {"type": "FeatureCollection", "features": perims},
+                       "spots": spots})
+    set_status("fire", True, "; ".join(errs) or None,
+               extra={"count": len(incidents), "spots": len(spots), "static": sum(s["static"] for s in spots)})
+
+
+# ---------------------------------------------------------------------------
 # Scheduler
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
@@ -1452,6 +1615,7 @@ def start_jobs():
     every(300, refresh_power, delay=7)
     every(600, refresh_asos, delay=3)
     every(6 * 3600, refresh_burn, delay=8)
+    every(600, refresh_fire, delay=9)
     threading.Thread(target=backfill_history, daemon=True, name="backfill").start()
     load_hourly_cache()
     every(600, refresh_hourly, delay=25)
